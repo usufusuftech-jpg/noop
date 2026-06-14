@@ -1,0 +1,231 @@
+// ── ID generator (zero dependencies, works everywhere) ────────────────────────
+
+function uid(): string {
+  // crypto.randomUUID is available in all modern browsers and Node 19+
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  // Fallback uuid v4
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+// ── Types ─────────────────────────────────────────────────────────────────────
+
+export interface UserProfile {
+  uid: string;
+  name: string;
+  email: string;
+  photoURL: string;
+  role: string;
+  status: string;
+  createdAt: number;
+  lastLogin: number;
+}
+
+export interface Chat {
+  id: string;
+  users: string[];
+  lastMessage: string;
+  updatedAt: number;
+}
+
+export interface Message {
+  id: string;
+  senderId: string;
+  text: string;
+  createdAt: number;
+}
+
+// ── Persistence ───────────────────────────────────────────────────────────────
+
+const KEY = "connectchat_store";
+
+interface StoreData {
+  users: Record<string, UserProfile>;
+  chats: Record<string, Chat>;
+  messages: Record<string, Message[]>;
+}
+
+function load(): StoreData {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        users: parsed.users ?? {},
+        chats: parsed.chats ?? {},
+        messages: parsed.messages ?? {},
+      };
+    }
+  } catch { /* corrupt data */ }
+  return { users: {}, chats: {}, messages: {} };
+}
+
+function save(data: StoreData) {
+  try { localStorage.setItem(KEY, JSON.stringify(data)); } catch { /* full */ }
+}
+
+let store = load();
+
+function persist() { save(store); }
+
+// ── User helpers ──────────────────────────────────────────────────────────────
+
+export function getUser(uid: string): UserProfile | null {
+  return store.users[uid] ?? null;
+}
+
+export function createUser(name: string, email: string, photoURL: string): UserProfile {
+  const id = "google-" + safeEncode(email).slice(0, 30);
+  const existing = store.users[id];
+  if (existing) {
+    existing.name = name;
+    existing.photoURL = photoURL;
+    existing.lastLogin = Date.now();
+    persist();
+    return existing;
+  }
+
+  const isFirstUser = Object.keys(store.users).length === 0;
+  const profile: UserProfile = {
+    uid: id, name, email, photoURL,
+    role: isFirstUser ? "admin" : "user",
+    status: "active",
+    createdAt: Date.now(),
+    lastLogin: Date.now(),
+  };
+  store.users[id] = profile;
+  persist();
+  return profile;
+}
+
+export function getAllUsers(): UserProfile[] {
+  return Object.values(store.users);
+}
+
+export function updateUserStatus(uid: string, status: string) {
+  const u = store.users[uid];
+  if (u) { u.status = status; persist(); }
+}
+
+export function updateUserRole(uid: string, role: string) {
+  const u = store.users[uid];
+  if (u) { u.role = role; persist(); }
+}
+
+// ── Chat helpers ──────────────────────────────────────────────────────────────
+
+export function getChatsForUser(uid: string): Chat[] {
+  return Object.values(store.chats)
+    .filter((c) => c.users.includes(uid))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function getAllChats(): Chat[] {
+  return Object.values(store.chats).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function startChat(uid1: string, uid2: string): string {
+  const sorted = [uid1, uid2].sort();
+  const existing = Object.values(store.chats).find(
+    (c) => c.users[0] === sorted[0] && c.users[1] === sorted[1]
+  );
+  if (existing) return existing.id;
+
+  const id = uid();
+  store.chats[id] = { id, users: sorted, lastMessage: "", updatedAt: Date.now() };
+  store.messages[id] = [];
+  persist();
+  return id;
+}
+
+// ── Message helpers ───────────────────────────────────────────────────────────
+
+export function getMessages(chatId: string): Message[] {
+  return store.messages[chatId] ?? [];
+}
+
+export function addMessage(chatId: string, senderId: string, text: string): Message {
+  const msg: Message = { id: uid(), senderId, text, createdAt: Date.now() };
+  if (!store.messages[chatId]) store.messages[chatId] = [];
+  store.messages[chatId].push(msg);
+  const chat = store.chats[chatId];
+  if (chat) { chat.lastMessage = text; chat.updatedAt = Date.now(); }
+  persist();
+  return msg;
+}
+
+export function deleteMessage(chatId: string, messageId: string) {
+  if (store.messages[chatId]) {
+    store.messages[chatId] = store.messages[chatId].filter((m) => m.id !== messageId);
+    persist();
+  }
+}
+
+// ── Stats ─────────────────────────────────────────────────────────────────────
+
+export function getStats() {
+  const users = Object.values(store.users);
+  let totalMessages = 0;
+  for (const msgs of Object.values(store.messages)) totalMessages += msgs.length;
+  return {
+    totalUsers: users.length,
+    activeUsers: users.filter((u) => u.status === "active").length,
+    bannedUsers: users.filter((u) => u.status === "banned").length,
+    totalChats: Object.keys(store.chats).length,
+    totalMessages,
+  };
+}
+
+// ── Cross-tab sync ────────────────────────────────────────────────────────────
+
+export function onStoreChange(cb: () => void) {
+  const handler = (e: StorageEvent) => {
+    if (e.key === KEY) { store = load(); cb(); }
+  };
+  window.addEventListener("storage", handler);
+  return () => window.removeEventListener("storage", handler);
+}
+
+export function reloadStore() { store = load(); }
+
+// ── Auth session ──────────────────────────────────────────────────────────────
+
+let currentUser: UserProfile | null = null;
+
+export function getCurrentUser(): UserProfile | null { return currentUser; }
+
+export function setCurrentUser(user: UserProfile | null) {
+  currentUser = user;
+  if (user) localStorage.setItem("connectchat_current_uid", user.uid);
+  else localStorage.removeItem("connectchat_current_uid");
+}
+
+export function getStoredUid(): string | null {
+  return localStorage.getItem("connectchat_current_uid") || null;
+}
+
+// ── Safe encode (no deprecated globals) ───────────────────────────────────────
+
+function safeEncode(str: string): string {
+  // Use manual UTF-8 → base64 encoding, no deprecated unescape()
+  try {
+    const bytes = new TextEncoder().encode(str);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary);
+  } catch {
+    // Fallback for extremely old environments
+    let hex = "";
+    for (let i = 0; i < str.length; i++) {
+      hex += str.charCodeAt(i).toString(16).padStart(2, "0");
+    }
+    return hex;
+  }
+}
